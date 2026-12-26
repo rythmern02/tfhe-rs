@@ -51,7 +51,8 @@ impl ServerKey {
             })
             .collect::<Vec<_>>();
 
-        let block_mask = Clear::cast_from(u128::from(self.message_modulus().0 - 1));
+        let message_bits = self.message_modulus().0.ilog2();
+        let block_mask = u64::from(self.message_modulus().0 - 1);
 
         let many_lut_chunk =
             ((self.message_modulus().0 * self.carry_modulus().0) / (1 << packing_size)) as usize;
@@ -77,12 +78,10 @@ impl ServerKey {
                 }
 
                 if real_n_blocks == 0 {
-                    real_n_blocks = BlockDecomposer::with_early_stop_at_zero(
-                        summed_clear,
-                        self.message_modulus().0.ilog2(),
-                    )
-                    .count()
-                    .min(n_blocks as usize) as u32;
+                    real_n_blocks =
+                        BlockDecomposer::with_early_stop_at_zero(summed_clear, message_bits)
+                            .count()
+                            .min(n_blocks as usize) as u32;
                 }
 
                 let funcs = (0..real_n_blocks)
@@ -90,14 +89,11 @@ impl ServerKey {
                         // The LUT is going to do a part of the dot prod for the corresponding
                         // block
                         move |block| {
-                            let mut summed_clear = Clear::ZERO;
-                            for (i, c) in clear_chunk.iter().rev().enumerate() {
-                                let block_selector = u128::from(block >> i) & 1;
-                                summed_clear += *c * Clear::cast_from(block_selector);
-                            }
-
-                            let shift = block_index * self.message_modulus().0.ilog2();
-                            (((summed_clear >> shift) & block_mask) << inner_shift).cast_into()
+                            let (lo, high) = sum_chunk_with_carry(clear_chunk, block);
+                            let shift = block_index * message_bits;
+                            let extracted =
+                                extract_block_with_carry(lo, high, shift, message_bits, block_mask);
+                            (extracted << inner_shift).cast_into()
                         }
                     })
                     .collect::<Vec<_>>();
@@ -253,5 +249,149 @@ impl ServerKey {
             clears,
             n_blocks,
         )
+    }
+}
+
+/// Computes the exact two's-complement sum of the selected elements of `clear_chunk`,
+/// returning `(lo, high)` such that the mathematical sum is `high * 2^Clear::BITS + bits(lo)`,
+/// where `bits(lo)` is the unsigned `Clear::BITS`-bit pattern of `lo`.
+fn sum_chunk_with_carry<Clear>(clear_chunk: &[Clear], block: u64) -> (Clear, i64)
+where
+    Clear: Numeric + OverflowingAdd<Clear, Output = Clear>,
+{
+    let mut lo = Clear::ZERO;
+    let mut carry: i64 = 0;
+    for (i, c) in clear_chunk.iter().rev().enumerate() {
+        if (block >> i) & 1 != 0 {
+            let (sum, overflowed) = lo.overflowing_add(*c);
+            lo = sum;
+            if overflowed {
+                if Clear::IS_SIGNED && *c < Clear::ZERO {
+                    carry -= 1;
+                } else {
+                    carry += 1;
+                }
+            }
+        }
+    }
+
+    let high = if Clear::IS_SIGNED && lo < Clear::ZERO {
+        carry - 1
+    } else {
+        carry
+    };
+
+    (lo, high)
+}
+
+/// Extracts `message_bits` bits starting at bit offset `shift` from the extended
+/// two's-complement value represented by `(lo, high)`.
+fn extract_block_with_carry<Clear>(
+    lo: Clear,
+    high: i64,
+    shift: u32,
+    message_bits: u32,
+    block_mask: u64,
+) -> u64
+where
+    Clear: Numeric + DecomposableInto<u64>,
+{
+    let clear_bits = Clear::BITS as u32;
+    if shift >= clear_bits {
+        let high_shift = shift - clear_bits;
+        let high_word = if high_shift >= i64::BITS {
+            if high < 0 {
+                !0u64
+            } else {
+                0u64
+            }
+        } else {
+            (high >> high_shift) as u64
+        };
+        high_word & block_mask
+    } else if shift + message_bits <= clear_bits {
+        (lo >> shift).cast_into() & block_mask
+    } else {
+        let low_bits_count = clear_bits - shift;
+        let low_mask = (1u64 << low_bits_count) - 1;
+        let low_part = (lo >> shift).cast_into() & low_mask;
+        let high_part = (high as u64) << low_bits_count;
+        (low_part | high_part) & block_mask
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reconstruct_unsigned<Clear>(
+        clears: &[Clear],
+        mask: u64,
+        message_bits: u32,
+        n_blocks: u32,
+    ) -> u128
+    where
+        Clear: Numeric + DecomposableInto<u64> + OverflowingAdd<Clear, Output = Clear>,
+    {
+        let block_mask = (1u64 << message_bits) - 1;
+        let (lo, high) = sum_chunk_with_carry(clears, mask);
+        let mut out = 0u128;
+        for block_index in 0..n_blocks {
+            let b = extract_block_with_carry(
+                lo,
+                high,
+                block_index * message_bits,
+                message_bits,
+                block_mask,
+            );
+            out |= u128::from(b) << (block_index * message_bits);
+        }
+        out
+    }
+
+    #[test]
+    fn test_narrow_clear_accumulator_u8_i8() {
+        // Unsigned u8 overflowing into u16 (reproducer from #4412)
+        assert_eq!(reconstruct_unsigned(&[200u8, 200u8], 0b11, 2, 8), 400);
+        // Signed i8 negative overflow into i16 (reproducer from #4412)
+        assert_eq!(
+            reconstruct_unsigned(&[-100i8, -100i8], 0b11, 2, 8) as u16 as i16,
+            -200
+        );
+        // Signed i8 positive overflow into i16
+        assert_eq!(
+            reconstruct_unsigned(&[100i8, 100i8], 0b11, 2, 8) as u16 as i16,
+            200
+        );
+        // Straddling word boundary (message_bits = 3, Clear::BITS = 8 -> block 2 covers bits 6..9)
+        assert_eq!(reconstruct_unsigned(&[200u8, 200u8], 0b11, 3, 6), 400);
+        assert_eq!(
+            reconstruct_unsigned(&[-100i8, -100i8], 0b11, 3, 6) as u16 as i16,
+            -200
+        );
+        // Mixed signs and 3 elements
+        assert_eq!(
+            reconstruct_unsigned(&[127i8, 127i8, 127i8], 0b111, 2, 8) as u16 as i16,
+            381
+        );
+        assert_eq!(
+            reconstruct_unsigned(&[-128i8, -128i8, -128i8], 0b111, 2, 8) as u16 as i16,
+            -384
+        );
+        assert_eq!(
+            reconstruct_unsigned(&[-128i8, -128i8, 127i8], 0b111, 2, 8) as u16 as i16,
+            -129
+        );
+        assert_eq!(
+            reconstruct_unsigned(&[100i8, 100i8, -50i8], 0b111, 2, 8) as u16 as i16,
+            150
+        );
+        assert_eq!(
+            reconstruct_unsigned(&[0i8, -1i8], 0b11, 2, 8) as u16 as i16,
+            -1
+        );
+        // Shift beyond Clear::BITS + 64 (sign extension vs zero extension)
+        assert_eq!(extract_block_with_carry(-1i8, -1, 100, 2, 0b11), 0b11);
+        assert_eq!(extract_block_with_carry(1u8, 0, 100, 2, 0b11), 0);
     }
 }
